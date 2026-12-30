@@ -22,22 +22,26 @@
 - Part count limit: `MAX_PARTS = 200` (implicit baseplate at `y = 0` is excluded).
 - Origin convention: every part is anchored by the integer **minimum corner `(min_x, min_y, min_z)`** of its rotated bounding box, eliminating `.5` half-stud coordinates.
 
-### 2.2 Rotation & LDraw Conversion (Right-Handed Alignment)
-- Internal and LDraw horizontal axes share a right-handed frame (`+X` right, `+Z` away from viewer), while vertical axes are opposite (internal `+y` up, LDraw `+Y` down; `1 stud = 20 LDU`, `1 plate = 8 LDU`).
-- Local voxel `(dx, dz)` (`0..W_x-1`, `0..W_z-1`) under `rot in {0, 90, 180, 270}` (clockwise viewed from above), re-anchored to `(0, 0)`:
+### 2.2 Rotation & LDraw Conversion
+- **Handedness & axes:** LDraw (`+X` right, `+Y` down, `+Z` away from viewer) is **right-handed**, whereas the internal grid (`+X` right, `+y` up, `+Z` away from viewer) is **left-handed** because only the vertical axis is flipped (`1 stud = 20 LDU`, `1 plate = 8 LDU`).
+- Both frames share the same **clockwise top-down horizontal rotation** (`+X -> -Z -> -X -> +Z`), matching the local voxel transform table and the proper (`det = +1`) LDraw 3×3 rotation matrices `R(rot)` below.
+- Local voxel `(dx, dz)` (`0..W_x-1`, `0..W_z-1`) under `rot in {0, 90, 180, 270}`, re-anchored to `(0, 0)`:
 
-| `rot` | Local Voxel `(dx', dz')` | Rotated Footprint `(R_x, R_z)` | LDraw 3×3 Matrix (row-major, `det = +1`) |
+| `rot` | Local Voxel `(dx', dz')` | Rotated Footprint `(R_x, R_z)` | LDraw 3×3 Matrix `R(rot)` (row-major, `det = +1`) |
 | --- | --- | --- | --- |
 | `r0` | `(dx, dz)` | `(W_x, W_z)` | `1 0 0  0 1 0  0 0 1` |
 | `r90` | `(dz, W_x - 1 - dx)` | `(W_z, W_x)` | `0 0 1  0 1 0  -1 0 0` |
 | `r180` | `(W_x - 1 - dx, W_z - 1 - dz)` | `(W_x, W_z)` | `-1 0 0  0 1 0  0 0 -1` |
 | `r270` | `(W_z - 1 - dz, dx)` | `(W_z, W_x)` | `0 0 -1  0 1 0  1 0 0` |
 
-- Standard top-center-origin LDraw world position:
+- Standard bounding-box top-center LDraw world position `center_pos_ldu = (X_ldu, Y_ldu, Z_ldu)`:
   - `X_ldu = (min_x + R_x / 2.0) * 20.0`
-  - `Z_ldu = (min_z + R_z / 2.0) * 20.0`
   - `Y_ldu = -(min_y + H_plates) * 8.0`
-- Any `.dat` whose native origin or default orientation differs (e.g., corner brick, slopes, doors/windows, fence) declares `local_offset_ldu` and `local_base_rot` per component (rotated together with part `rot`) and is visually verified in BrickLink Studio on Day 5.
+  - `Z_ldu = (min_z + R_z / 2.0) * 20.0`
+- **Component offset & base-rotation composition:** Any `.dat` whose native origin or default orientation differs from the standard top-center `r0` convention (e.g., corner brick, slopes, doors/windows, fence) declares `local_offset_ldu` (in the `r0` part's LDraw frame, relative to `center_pos_ldu`) and `local_base_rot in {0, 90, 180, 270}`:
+  - `world_pos_ldu = center_pos_ldu + R(rot) @ local_offset_ldu`
+  - `world_rot_matrix = R((rot + local_base_rot) % 360)`
+  - All 30 parts are visually verified in BrickLink Studio on Day 5 (`PR #4`).
 
 ---
 
@@ -87,10 +91,13 @@
 ## 4. Compact DSL Contract (`lego/dsl.py`)
 
 - Line format: `<part> <color> <rot> <y> <x> <z>`, lowercase ASCII, single-space separated, `\n` terminated (e.g., `b2x4 red r0 0 2 3`).
-- Canonical sort key: `(y, x, z, part, rot, color)` strictly non-decreasing; duplicate placements are rejected.
-- Parsing modes:
-  - `strict=True` (default, model evaluation): rejects blank lines, comments, extra spaces, unknown tokens, or non-integer coordinates with line-numbered `DSLParseError`.
-  - `strict=False` (hand-authored test files): ignores blank lines and `#` comment lines.
+- Canonical sort key: `canonical_key(b) = (b.y, b.x, b.z, b.part, b.rot, b.color)`, where `b.rot` is compared as `int` (`0 < 90 < 180 < 270`). Valid canonical sequences are **strictly increasing** on `canonical_key` (no out-of-order or duplicate placements).
+- Responsibility split:
+  - `parse_dsl(text, *, strict=True)`: validates lexical syntax, catalog vocabulary (`part`, `color`, `rot`), and integer coordinates, raising `DSLParseError(line_no, message)` on failure. It **does not enforce ordering or deduplication**, so unordered or duplicate negative samples can still be parsed and scored by the validator.
+    - `strict=True` (default, model evaluation): rejects blank lines, `#` comment lines, leading/trailing/multiple spaces, unknown tokens, or non-integer coordinates.
+    - `strict=False` (hand-authored test files): ignores blank lines and `#` comment lines.
+  - `serialize_dsl(bricks, *, canonical_sort=True)`: formats bricks into canonical DSL lines; when `canonical_sort=True`, sorts by `canonical_key` without silently dropping duplicates.
+  - Out-of-order and duplicate rejections are enforced by `ValidatorState` (`enforce_canonical=True`).
 
 ---
 
@@ -101,13 +108,16 @@ Maintains boolean occupancy grid `occupied[48, 16, 16]` and stud grid `top_studs
 `ValidatorState.can_place(brick)` / `add(brick)` checks in exact order and returns `ValidationResult(ok, code, brick_index, message)`:
 
 1. `PART_LIMIT_EXCEEDED`: part count already at `MAX_PARTS (200)`.
-2. `NON_CANONICAL_ORDER`: `(brick.y, brick.x, brick.z) < (last.y, last.x, last.z)` when `enforce_canonical=True`.
+2. `NON_CANONICAL_ORDER`: `canonical_key(brick) <= canonical_key(last)` when `enforce_canonical=True` (prevents both duplicates and same-anchor ordering ambiguity such as `b2x2c` at `r180` + `b1x1` at `(0, 0, 0)`).
 3. `OUT_OF_BOUNDS`: any occupied voxel outside `x in [0, 15]`, `z in [0, 15]`, `y in [0, 47]`.
 4. `COLLISION`: any occupied voxel overlaps `occupied`.
 5. `NO_SUPPORT`: let `supported = {(x+dx, z+dz) | (dx, dz) in bottom_antistuds(rot) and top_studs[y, x+dx, z+dz]}`; fail if `len(supported) == 0` (guarantees 100% ground connectivity by induction over ascending `y`).
 6. `CANTILEVER_EXCEEDED`: for every `(bx, bz) in bottom_antistuds(rot)`, compute minimum Chebyshev distance `min(max(|bx - sx|, |bz - sz|))` to `supported`; fail if any cell exceeds `2`.
 
-Also provides stateless `validate_build(bricks) -> ValidationResult` and exact `O(volume)` undo via `rollback(steps=1)`.
+**Error & rollback edge behavior:**
+- Invalid `Brick` vocabulary passed directly in Python (unknown `part` or `rot not in {0, 90, 180, 270}`) fails fast by raising `KeyError` / `ValueError` rather than returning a physical `ValidationResult`.
+- `rollback(steps: int = 1) -> list[Brick]`: raises `ValueError` if `steps < 0` or `steps > len(placed_bricks)`; returns `[]` if `steps == 0`; otherwise undoes the last `steps` placements in `O(volume)` and returns the removed bricks in their **original placement order** (`[b_{n-steps}, ..., b_{n-1}]`).
+- Also provides stateless `validate_build(bricks) -> ValidationResult`.
 
 ---
 
@@ -115,11 +125,11 @@ Also provides stateless `validate_build(bricks) -> ValidationResult` and exact `
 
 - **`.ldr` export**:
   - Standard header (`0 Name:`, `0 Author:`, `0 !LDRAW_ORG Unofficial_Model`).
-  - `include_baseplate=True` (default): emits a `16×16 plate` (`91405.dat`) at `y = -1` (`Y_ldu = 0`) followed by `0 STEP`.
-  - Iterates canonical `bricks`, inserting `0 STEP` whenever `brick.y > prev_y`, expanding each `brick` into 1 (standard) or 2 (door/window) Type-1 LDraw lines.
+  - `include_baseplate=True` (default): emits a `16×16 plate` (`91405.dat`) at `y = -1` (`Y_ldu = 0`) using `baseplate_color: str = "light_gray"` (LDraw `71` / BL `86`), followed by `0 STEP`.
+  - Iterates canonical `bricks`, inserting `0 STEP` whenever `brick.y > prev_y`, expanding each `brick` via `PartSpec.components` into 1 (standard) or 2 (door/window) Type-1 LDraw lines.
 - **BOM export**:
-  - `export_bom_csv(bricks, include_baseplate=False) -> str`: aggregates counts by expanded `(ldraw_id, bl_color_id)`.
-  - `export_bricklink_xml(bricks, include_baseplate=False) -> str`: emits standard BrickLink Wanted List `<INVENTORY><ITEM>...</ITEM></INVENTORY>` XML.
+  - `export_bom_csv(bricks, *, include_baseplate=False, baseplate_color="light_gray") -> str`: emits CSV with header `bricklink_id,ldraw_id,bl_color_id,color_name,qty`, aggregating counts by expanded `(bricklink_id, ldraw_id, bl_color_id, color_name)` (`ldraw_id` matches `LDrawComponent.ldraw_id`, e.g., `3001.dat`), sorted ascending by `(bricklink_id, bl_color_id)`.
+  - `export_bricklink_xml(bricks, *, include_baseplate=False, baseplate_color="light_gray") -> str`: emits standard BrickLink Wanted List `<INVENTORY><ITEM>...</ITEM></INVENTORY>` XML sorted by `(bricklink_id, bl_color_id)`.
 
 ---
 
@@ -127,6 +137,13 @@ Also provides stateless `validate_build(bricks) -> ValidationResult` and exact `
 
 ```python
 # lego/catalog.py
+@dataclass(frozen=True, slots=True)
+class ColorSpec:
+    name: str
+    ldraw_id: int
+    bricklink_id: int
+
+
 @dataclass(frozen=True, slots=True)
 class LDrawComponent:
     ldraw_id: str
@@ -146,12 +163,25 @@ class PartSpec:
     components: tuple[LDrawComponent, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class RotatedGeometry:
+    size_xyz: tuple[int, int, int]  # (R_x, H_plates, R_z)
+    voxels: tuple[tuple[int, int, int], ...]
+    top_studs: tuple[tuple[int, int], ...]
+    bottom_antistuds: tuple[tuple[int, int], ...]
+
+
 def get_part(code: str) -> PartSpec: ...
 def get_rotated_geometry(code: str, rot: int) -> RotatedGeometry: ...  # cached
 def get_color(name: str) -> ColorSpec: ...
 
 
 # lego/dsl.py
+class DSLParseError(ValueError):
+    line_no: int
+    message: str
+
+
 @dataclass(frozen=True, slots=True)
 class Brick:
     part: str
@@ -162,6 +192,7 @@ class Brick:
     z: int
 
 
+def canonical_key(brick: Brick) -> tuple[int, int, int, str, int, str]: ...
 def parse_dsl(text: str, *, strict: bool = True) -> list[Brick]: ...
 def serialize_dsl(bricks: Sequence[Brick], *, canonical_sort: bool = True) -> str: ...
 
@@ -189,10 +220,24 @@ def validate_build(bricks: Sequence[Brick]) -> ValidationResult: ...
 
 # lego/export_ldr.py
 def export_ldr(
-    bricks: Sequence[Brick], *, name: str = "moc", include_baseplate: bool = True
+    bricks: Sequence[Brick],
+    *,
+    name: str = "moc",
+    include_baseplate: bool = True,
+    baseplate_color: str = "light_gray",
 ) -> str: ...
-def export_bom_csv(bricks: Sequence[Brick], *, include_baseplate: bool = False) -> str: ...
-def export_bricklink_xml(bricks: Sequence[Brick], *, include_baseplate: bool = False) -> str: ...
+def export_bom_csv(
+    bricks: Sequence[Brick],
+    *,
+    include_baseplate: bool = False,
+    baseplate_color: str = "light_gray",
+) -> str: ...
+def export_bricklink_xml(
+    bricks: Sequence[Brick],
+    *,
+    include_baseplate: bool = False,
+    baseplate_color: str = "light_gray",
+) -> str: ...
 ```
 
 ---
@@ -201,8 +246,8 @@ def export_bricklink_xml(bricks: Sequence[Brick], *, include_baseplate: bool = F
 
 | PR | Branch | Est. LoC | Required `pytest` Cases |
 | --- | --- | --- | --- |
-| `PR #0` | `chore/repo-ci-scaffold` | ~150 | CI (`ruff` + `pytest`) green; RFC & PR templates in place |
+| `PR #0` | `chore/repo-ci-scaffold` | ~150 | CI (`ruff` + `pytest`) green on GitHub Actions; RFC & PR templates in place |
 | `PR #1` | `feat/part-catalog` | ~250 | 30 parts & 12 colors completeness; `b2x2c` 4-rotation L-voxels; `tile`/`sr1x2`/`fence` empty `top_studs`; `si2x2`/`arch1x4` exact `bottom_antistuds` |
-| `PR #2` | `feat/compact-dsl` | ~200 | Parse/serialize round-trip; canonical sort stability; invalid tokens/coords/blank lines raise `DSLParseError` in `strict=True` |
-| `PR #3` | `feat/online-validator` | ~300 | Bounds/collision/order checks; stacking on `tile` or `slope` face returns `NO_SUPPORT`; `b1x6` bridging 4-stud gap passes; single-end diving board & single-pillar `arch1x4` return `CANTILEVER_EXCEEDED`; `rollback()` restores grid exactly |
-| `PR #4` | `feat/ldr-export` | ~250 | LDU/Y-down math & `det=+1` rotation matrices; door/window expand to 2 LDraw lines & split BOM rows; `0 STEP` on `y` increment; 3 hand-authored builds verified clip-free in BrickLink Studio |
+| `PR #2` | `feat/compact-dsl` | ~200 | Parse/serialize round-trip; `canonical_key` sorting (`rot` as `int`); unordered inputs parse cleanly; invalid tokens/coords/blank lines raise `DSLParseError` with `line_no` in `strict=True` |
+| `PR #3` | `feat/online-validator` | ~300 | Bounds/collision/order checks (including `b2x2c` at `r180` + `b1x1` same-anchor ordering); stacking on `tile` or `slope` face returns `NO_SUPPORT`; `b1x6` bridging 4-stud gap passes; single-end diving board & single-pillar `arch1x4` return `CANTILEVER_EXCEEDED`; `rollback()` exact restore & invalid `steps` raise `ValueError` |
+| `PR #4` | `feat/ldr-export` | ~250 | LDU/Y-down math, `local_offset_ldu`/`local_base_rot` composition & `det=+1` rotation matrices; door/window expand to 2 LDraw lines & split BOM CSV/XML rows; default `light_gray` baseplate; `0 STEP` on `y` increment; 3 hand-authored builds verified clip-free in BrickLink Studio |
